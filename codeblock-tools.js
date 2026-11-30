@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Codeblock Tools
 // @namespace    https://tampermonkey.net/
-// @version      1.14.0
+// @version      1.14.1
 // @description  Fast, modern controls for ChatGPT code blocks: glass top bar (language + icons), precise collapse, wrap, find, exact copy, line numbers with wrap-continuation, and diff/patch tools. Slide-out +/- tray (no pre-reserved space). Streaming-safe finalize. User-configurable exclude list (default: mermaid).
 // @author       You
 // @match        https://chat.openai.com/*
@@ -68,10 +68,10 @@
      *  scroller: HTMLElement, pair: HTMLElement, gutter: HTMLElement, gutterList: HTMLOListElement, codeWrap: HTMLElement,
      *  pre: HTMLPreElement, code: HTMLElement, language: string,
      *  inDiff: boolean, diffBackup: string|null,
-     *  pill: HTMLElement, search: { needle: string, ranges: Array<{start:number,end:number}>, index: number, groups: HTMLElement[][] },
+     *  pill: HTMLElement, search: { open: boolean, needle: string, index: number, groups: HTMLElement[][] },
      *  wrapOn: boolean, collapseMode: 'none'|'lines'|'pill', heightPx: number, userResized: boolean, lh: number,
      *  hideAdd: boolean, hideDel: boolean,
-     *  streamObs?: MutationObserver|null, streamTimer?: number|null, streaming?: boolean, squelchUntil?: number,
+     *  streamObs?: MutationObserver|null, streamTimer?: number|null, streaming?: boolean,
      *  isFinalizing?: boolean
      * }} BlockState
      */
@@ -525,11 +525,11 @@
         container, topbar, toolbar, langBadge, scroller, pair, gutter, gutterList: ol, codeWrap,
         pre, code, language: lang,
         inDiff: false, diffBackup: null, pill,
-        search: { needle: '', ranges: [], index: -1, groups: [] },
+        search: { open: false, needle: '', index: -1, groups: [] },
         wrapOn: !!SETTINGS.wrap, collapseMode: SETTINGS.collapseMode,
         heightPx: SETTINGS.defaultHeightPx, userResized: false, lh: 0,
         hideAdd: false, hideDel: false,
-        streamObs: null, streamTimer: null, streaming: false, squelchUntil: 0,
+        streamObs: null, streamTimer: null, streaming: false,
         isFinalizing: false
       };
   
@@ -589,6 +589,8 @@
     function applySyntaxHighlight(st) {
       try {
         if (window.hljs && st.language && st.language.toLowerCase() !== 'text') {
+          // The caller replaced the old highlighted markup with fresh text.
+          delete st.code.dataset.highlighted;
           window.hljs.highlightElement(st.code);
           st.code.classList.add('hljs');
         }
@@ -755,19 +757,45 @@
     }
   
     // --------------------------- Copy / Text ----------------------------------
-    function getPlainText(st) {
-      const dlines = Array.from(st.code.querySelectorAll('.vmcb-dline'));
-      if (dlines.length) return dlines.map(n => n.textContent || '').join('\n');
-      const lineEls = Array.from(st.code.querySelectorAll('.vmcb-ln'));
-      if (lineEls.length) return lineEls.map(n => n.textContent || '').join('\n');
-      return (st.code.textContent || '').replace(/\r\n/g, '\n');
+    const RENDERED_LINE = '.vmcb-ln, .vmcb-dline';
+
+    function readCodeText(code, { nodes, restoreDiffHeads = false } = {}) {
+      const parts = [];
+      let offset = 0, seenLine = false;
+      const add = (text, node) => {
+        if (!text) return;
+        if (nodes && node) nodes.push({ node, start: offset, end: offset + text.length });
+        offset += text.length;
+        parts.push(text);
+      };
+      for (const child of code.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) add(child.data, child);
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        if (child.matches(RENDERED_LINE)) {
+          // Line spans provide the layout without newline text nodes. Bare text
+          // may also be present if the page appended output since the last render.
+          if (seenLine) add('\n');
+          seenLine = true;
+          if (restoreDiffHeads) add(child.dataset.vmcbHeadRemoved);
+        }
+        if (!nodes) add(child.textContent);
+        else {
+          const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) add(node.data, node);
+        }
+      }
+      return parts.join('');
     }
+
+    function getPlainText(st) { return readCodeText(st.code).replace(/\r\n/g, '\n'); }
   
     // --------------------------- Search ---------------------------------------
     function toggleSearchBox(st, on) {
       const box = st.container.querySelector('.vmcb-searchbox');
       const input = box?.querySelector('input');
       if (!box || !input) return;
+      st.search.open = on;
       box.style.display = on ? 'flex' : 'none';
       const caseBtn = box.querySelector('[data-role="search-case"]');
       if (caseBtn) caseBtn.setAttribute('aria-pressed', SETTINGS.searchCaseSensitive ? 'true' : 'false');
@@ -777,100 +805,67 @@
         setTimeout(() => input.focus(), 0);
         runSearch(st, input.value || '');
       } else {
-        clearHighlights(st);
+        editCodeMarkup(st, () => clearHighlights(st));
         updateSearchCounter(st, 0, -1);
       }
     }
   
-    function runSearch(st, needle) {
+    function runSearch(st, needle, { preserveIndex = false } = {}) {
+      const previousIndex = st.search.index;
       st.search.needle = needle;
-      clearHighlights(st);
-      if (!needle) { updateSearchCounter(st, 0, -1); return; }
-  
-      const hay = (st.code.textContent || '').replace(/\r\n/g, '\n');
-      const ranges = [];
-      const flags = SETTINGS.searchCaseSensitive ? 'g' : 'gi';
-      let re; try { re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); } catch { return; }
-  
-      let m, safety = 0;
-      while ((m = re.exec(hay)) !== null) {
-        ranges.push({ start: m.index, end: m.index + m[0].length });
-        if (m.index === re.lastIndex) re.lastIndex++;
-        if (++safety > SETTINGS.searchMaxMarks) break;
-      }
-  
-      st.search.ranges = ranges;
-      st.search.index = ranges.length ? 0 : -1;
-      st.search.groups = highlightRanges(st, ranges);
-      updateSearchCounter(st, ranges.length, st.search.index);
-      if (ranges.length) scrollToMatch(st, st.search.index);
-    }
-  
-    function buildTextIndex(root) {
-      const nodes = [];
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-        acceptNode(n){ return (n.nodeValue && n.nodeValue.length) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT; }
+      editCodeMarkup(st, () => {
+        clearHighlights(st);
+        if (!needle) return;
+        const nodes = [], ranges = [];
+        const hay = readCodeText(st.code, { nodes });
+        const flags = SETTINGS.searchCaseSensitive ? 'g' : 'gi';
+        const re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+        let m;
+        while (ranges.length < SETTINGS.searchMaxMarks && (m = re.exec(hay)) !== null) {
+          ranges.push({ start: m.index, end: m.index + m[0].length });
+        }
+        st.search.groups = highlightRanges(nodes, ranges);
       });
-      let off = 0, node;
-      while ((node = walker.nextNode())) {
-        const len = node.nodeValue.length;
-        nodes.push({ node, start: off, end: off + len, len });
-        off += len;
-      }
-      return nodes;
+      const total = st.search.groups.length;
+      st.search.index = total ? Math.min(Math.max(preserveIndex ? previousIndex : 0, 0), total - 1) : -1;
+      updateSearchCounter(st, total, st.search.index);
+      if (total && !preserveIndex) scrollToMatch(st, st.search.index);
+    }
+
+    function refreshActiveSearch(st) {
+      if (st.search.open) runSearch(st, st.search.needle, { preserveIndex: true });
     }
   
-    function highlightRanges(st, ranges) {
-      const nodes = buildTextIndex(st.code);
-      const groups = [];
-      for (const { start, end } of ranges) {
-        let sIdx = -1, eIdx = -1;
-        for (let i = 0; i < nodes.length; i++) {
-          if (sIdx < 0 && nodes[i].end > start) sIdx = i;
-          if (nodes[i].start < end) eIdx = i;
-          if (nodes[i].start >= end) break;
+    function highlightRanges(nodes, ranges) {
+      const groups = new Array(ranges.length);
+      let lastNode = nodes.length - 1;
+      // Each mark only wraps text, never a line or a syntax element. Work
+      // backward so splitting a text node cannot invalidate earlier offsets.
+      for (let i = ranges.length - 1; i >= 0; i--) {
+        const { start, end } = ranges[i];
+        while (lastNode >= 0 && nodes[lastNode].start >= end) lastNode--;
+        const group = [];
+        for (let j = lastNode; j >= 0 && nodes[j].end > start; j--) {
+          const part = nodes[j];
+          const from = Math.max(0, start - part.start);
+          const to = Math.min(end, part.end) - part.start;
+          if (to < part.node.length) part.node.splitText(to);
+          const text = from ? part.node.splitText(from) : part.node;
+          const mark = document.createElement('mark');
+          mark.className = 'vmcb-highlight';
+          text.replaceWith(mark);
+          mark.appendChild(text);
+          group.push(mark);
         }
-        if (sIdx < 0 || eIdx < 0) { groups.push([]); continue; }
-  
-        const sNode = nodes[sIdx].node;
-        const eNode = nodes[eIdx].node;
-        const sOff  = Math.max(0, start - nodes[sIdx].start);
-        const eOff  = Math.min(nodes[eIdx].len, end - nodes[eIdx].start);
-  
-        const rng = document.createRange();
-        rng.setStart(sNode, sOff);
-        rng.setEnd(eNode, eOff);
-        try {
-          const mark = document.createElement('mark'); mark.className = 'vmcb-highlight';
-          rng.surroundContents(mark); groups.push([mark]);
-        } catch {
-          const subgroup = [];
-          let pos = start;
-          for (let i = sIdx; i <= eIdx; i++) {
-            const n = nodes[i];
-            const s = Math.max(0, pos - n.start);
-            const e = Math.min(n.len, end - n.start);
-            if (e > s) {
-              const rr = document.createRange();
-              rr.setStart(n.node, s); rr.setEnd(n.node, e);
-              const mk = document.createElement('mark'); mk.className = 'vmcb-highlight';
-              rr.surroundContents(mk); subgroup.push(mk);
-            }
-            pos = Math.max(pos, n.end);
-          }
-          groups.push(subgroup);
-        }
+        groups[i] = group.reverse();
       }
       return groups;
     }
   
     function clearHighlights(st) {
       st.search.groups = [];
-      qsa('mark.vmcb-highlight', st.pre).forEach(mark => {
-        const parent = mark.parentNode;
-        while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-        parent.removeChild(mark);
-      });
+      st.search.index = -1;
+      qsa('mark.vmcb-highlight', st.code).forEach(mark => mark.replaceWith(...mark.childNodes));
     }
     function updateSearchCounter(st, total, idx) {
       const countEl = st.container.querySelector('.vmcb-searchbox .vmcb-count');
@@ -887,9 +882,10 @@
       st.scroller.scrollTo({ top: st.scroller.scrollTop + delta, behavior: smooth ? 'smooth' : 'auto' });
     }
     function jumpMatch(st, dir) {
-      if (!st.search.ranges.length) return;
-      st.search.index = (st.search.index + dir + st.search.ranges.length) % st.search.ranges.length;
-      updateSearchCounter(st, st.search.ranges.length, st.search.index);
+      const total = st.search.groups.length;
+      if (!total) return;
+      st.search.index = (st.search.index + dir + total) % total;
+      updateSearchCounter(st, total, st.search.index);
       scrollToMatch(st, st.search.index, true);
     }
   
@@ -957,6 +953,9 @@
       if (st.inDiff) exitDiffMode(st, { restore: false });
       st.diffBackup = getPlainText(st);
       st.inDiff = true;
+      clearTimeout(st.streamTimer);
+      st.streamTimer = null;
+      st.streaming = false;
       st.code.className = (st.code.className || '').replace(/language-[^\s]+/g, '').trim() + ' language-diff';
       st.code.textContent = patchText.replace(/\r\n/g, '\n');
       applyDiffStyling(st);
@@ -970,6 +969,7 @@
       refreshLineHeight(st);
       refreshGutter(st);
       updateDiffGroupVisibility(st);
+      refreshActiveSearch(st);
     }
   
     function exitDiffMode(st, { restore }) {
@@ -978,18 +978,19 @@
       const diffBtn = st.toolbar.querySelector('[data-role="diff"]');
       if (resetBtn) resetBtn.style.display = 'none';
       if (diffBtn) diffBtn.setAttribute('aria-pressed', 'false');
-      st.inDiff = false;
-  
       if (restore && st.diffBackup != null) {
-        st.code.textContent = st.diffBackup;
-        if (st.language) {
-          st.code.className = (st.code.className || '').replace(/language-[^\s]+/g, '').trim() + ' language-' + st.language;
-        }
-        applySyntaxHighlight(st);
-        ensureDiffStructureIfNeeded(st);
-        if (!hasDiffLines(st)) wrapLinesPreserveMarkup(st);
+        editCodeMarkup(st, () => {
+          st.code.textContent = st.diffBackup;
+          if (st.language) {
+            st.code.className = (st.code.className || '').replace(/language-[^\s]+/g, '').trim() + ' language-' + st.language;
+          }
+          applySyntaxHighlight(st);
+          ensureDiffStructureIfNeeded(st);
+          if (!hasDiffLines(st)) wrapLinesPreserveMarkup(st);
+        });
         refreshLineHeight(st);
       }
+      st.inDiff = false;
       st.hideAdd = st.hideDel = false;
       st.container.dataset.hideAdd = 'off';
       st.container.dataset.hideDel = 'off';
@@ -997,6 +998,7 @@
   
       refreshGutter(st); autoHeight(st); applyCollapseState(st);
       updateDiffGroupVisibility(st);
+      if (restore) refreshActiveSearch(st);
     }
   
     function updateDiffGroupVisibility(st) {
@@ -1184,17 +1186,26 @@
     }
   
     // --------------------------- Streaming watcher ----------------------------
+    function queueStreamFinalize(st) {
+      if (st.inDiff) return;
+      st.streaming = true;
+      clearTimeout(st.streamTimer);
+      st.streamTimer = setTimeout(() => finalizeStream(st), SETTINGS.streamStabilizeMs);
+    }
+
+    function editCodeMarkup(st, edit) {
+      const observer = st.streamObs;
+      // A page update may already be queued earlier in this turn. Keep its
+      // debounce, and drain only the records from our synchronous markup edits.
+      if (observer?.takeRecords().length) queueStreamFinalize(st);
+      try { edit(); }
+      finally { observer?.takeRecords(); }
+    }
+
     function armStreamingWatcher(st) {
       try { st.streamObs?.disconnect(); } catch {}
       st.streaming = false;
-      const obs = new MutationObserver(() => {
-        const now = performance.now();
-        if (st.inDiff) return;
-        if (st.squelchUntil && now < st.squelchUntil) return;
-        st.streaming = true;
-        if (st.streamTimer) clearTimeout(st.streamTimer);
-        st.streamTimer = setTimeout(() => finalizeStream(st), SETTINGS.streamStabilizeMs);
-      });
+      const obs = new MutationObserver(() => queueStreamFinalize(st));
       obs.observe(st.code, { childList: true, characterData: true, subtree: true });
       st.streamObs = obs;
     }
@@ -1204,44 +1215,33 @@
       setTimeout(() => { if (!st.streaming) finalizeStream(st); }, 100);
     }
   
-    function collectRawFromDom(st) {
-      if (hasDiffLines(st)) {
-        return qsa('.vmcb-dline', st.code).map(n => n.textContent || '').join('\n');
-      }
-      return (st.code.textContent || '').replace(/\r\n/g, '\n');
-    }
-  
     function finalizeStream(st) {
-      if (st.isFinalizing) return;
+      if (st.isFinalizing || st.inDiff) return;
       st.isFinalizing = true;
-  
-      st.streaming = false;
-      try { st.streamObs?.disconnect(); } catch {}
-  
-      const rawBefore = collectRawFromDom(st);
-  
-      // Rebuild cleanly from raw text each pass (idempotent)
-      st.code.textContent = rawBefore;
-      stripFencesAndLangHeader(st);
-      if (st.language) st.code.className = (st.code.className || '').replace(/language-[^\s]+/g, '').trim() + ' language-' + st.language;
-  
-      applySyntaxHighlight(st);
-      ensureDiffStructureIfNeeded(st);
-      if (!hasDiffLines(st)) wrapLinesPreserveMarkup(st);
-  
-      if (st.hideAdd) setHideDiffChar(st, 'add', true);
-      if (st.hideDel) setHideDiffChar(st, 'del', true);
-  
-      refreshLineHeight(st); refreshGutter(st); autoHeight(st); applyCollapseState(st);
-      updateDiffGroupVisibility(st);
-  
-      st.isFinalizing = false;
-      armStreamingWatcher(st);
-    }
-  
-    function squelchStream(st, ms = SETTINGS.streamStabilizeMs) {
-      st.squelchUntil = performance.now() + ms;
-      setTimeout(() => { if (performance.now() >= st.squelchUntil) st.squelchUntil = 0; }, ms + 50);
+      clearTimeout(st.streamTimer);
+      st.streamTimer = null;
+      st.streamObs?.disconnect();
+      try {
+        const wasFormatted = Array.from(st.code.children).some((child) => child.matches(RENDERED_LINE));
+        const raw = readCodeText(st.code, { restoreDiffHeads: true }).replace(/\r\n/g, '\n');
+        st.code.textContent = raw;
+        if (!wasFormatted) stripFencesAndLangHeader(st);
+        if (st.language) st.code.className = (st.code.className || '').replace(/language-[^\s]+/g, '').trim() + ' language-' + st.language;
+
+        applySyntaxHighlight(st);
+        ensureDiffStructureIfNeeded(st);
+        if (!hasDiffLines(st)) wrapLinesPreserveMarkup(st);
+
+        if (st.hideAdd) setHideDiffChar(st, 'add', true);
+        if (st.hideDel) setHideDiffChar(st, 'del', true);
+
+        refreshLineHeight(st); refreshGutter(st); autoHeight(st); applyCollapseState(st);
+        updateDiffGroupVisibility(st);
+        refreshActiveSearch(st);
+      } finally {
+        st.isFinalizing = false;
+        armStreamingWatcher(st);
+      }
     }
   
     // --------------------------- Modal / Toast --------------------------------
@@ -1354,22 +1354,22 @@
             e.preventDefault();
             if (st.streaming) { toast('Waiting for generation to settle…'); return; }
             if (!hasDiffLines(st)) return;
-            squelchStream(st, 800);
             st.hideDel = !st.hideDel;
             st.container.dataset.hideDel = st.hideDel ? 'on' : 'off';
             roleEl.setAttribute('aria-pressed', st.hideDel ? 'true' : 'false');
-            setHideDiffChar(st, 'del', st.hideDel);
+            editCodeMarkup(st, () => setHideDiffChar(st, 'del', st.hideDel));
+            refreshActiveSearch(st);
             break;
           }
           case 'diff-plus': {
             e.preventDefault();
             if (st.streaming) { toast('Waiting for generation to settle…'); return; }
             if (!hasDiffLines(st)) return;
-            squelchStream(st, 800);
             st.hideAdd = !st.hideAdd;
             st.container.dataset.hideAdd = st.hideAdd ? 'on' : 'off';
             roleEl.setAttribute('aria-pressed', st.hideAdd ? 'true' : 'false');
-            setHideDiffChar(st, 'add', st.hideAdd);
+            editCodeMarkup(st, () => setHideDiffChar(st, 'add', st.hideAdd));
+            refreshActiveSearch(st);
             break;
           }
         }
@@ -1418,4 +1418,3 @@
     function requestIdleCallbackSafe(fn) { if ('requestIdleCallback' in window) return window.requestIdleCallback(fn, { timeout: 800 }); return setTimeout(fn, 50); }
   
   })();
-  
